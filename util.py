@@ -160,13 +160,6 @@ def local_feature_importance(model, data, feature_cols):
 
 AVG_HRS_PER_CYCLE=5
 
-def calculate_reactive_maintenance_cost(labor_cost, fix_time, inv_time, aircraft_ev):
-    missed_cycles = (inv_time + fix_time) / AVG_HRS_PER_CYCLE
-
-
-    return ((labor_cost + aircraft_ev) * (fix_time + inv_time))
-
-
 def calculate_predictive_maintenance_cost(labor_cost, fix_time, aircraft_ev, engine_cost, engine_life, missed_cycles):
     """
     engine_life: per-engine estimated total life in cycles (age + predicted RUL).
@@ -178,6 +171,35 @@ def calculate_predictive_maintenance_cost(labor_cost, fix_time, aircraft_ev, eng
     engine_cost_per_cycle = engine_cost / engine_life
     downtime = (labor_cost + aircraft_ev) * fix_time * len(engine_life)
     return downtime + np.sum(engine_cost_per_cycle * missed_cycles)
+
+
+def calculate_perfect_maintenance_cost(labor_cost, fix_time, aircraft_ev, engine_cost, engine_life):
+    """
+    Fleet cost with perfect foresight: every engine is replaced exactly one cycle before it
+    fails. A benchmark for the predictive cost, which wastes more life on its safety buffer.
+    """
+    return calculate_predictive_maintenance_cost(
+        labor_cost, fix_time, aircraft_ev, engine_cost, engine_life, missed_cycles=1
+    )
+
+
+def calculate_fixed_interval_maintenance_cost(
+    labor_cost, fix_time, aircraft_ev, engine_cost, engine_life, interval
+):
+    """
+    Fleet cost of replacing every engine each `interval` cycles, whatever its condition.
+
+    Over an engine's estimated total life, engine_life / interval replacements are needed
+    instead of one, so it pays for that many downtime events plus the extra engines.
+
+    Failure costs are not modeled: an engine that fails before the interval is charged one
+    ordinary replacement, so the cost is understated if the interval exceeds any engine's life.
+
+    engine_life: per-engine estimated total life in cycles (age + predicted RUL).
+    """
+    replacements = np.maximum(np.asarray(engine_life, dtype=float) / interval, 1)
+    downtime = (labor_cost + aircraft_ev) * fix_time * replacements
+    return float(np.sum(downtime + engine_cost * (replacements - 1)))
 
 
 def remaining_life_value(age, predicted_rul, engine_cost):

@@ -4,9 +4,11 @@ import numpy as np
 import tensorflow as tf
 from util import (
     nasa_loss, local_feature_importance, create_windows,
-    mc_dropout_predict, scale_interval, trajectory_stability, calculate_reactive_maintenance_cost,
-    calculate_predictive_maintenance_cost, aircraft_replacement_recommendation
+    mc_dropout_predict, scale_interval, trajectory_stability,
+    calculate_predictive_maintenance_cost, calculate_fixed_interval_maintenance_cost,
+    calculate_perfect_maintenance_cost, aircraft_replacement_recommendation
 )
+import itertools
 import json
 from sklearn.metrics import root_mean_squared_error, mean_absolute_error
 import plotly.graph_objects as go
@@ -52,8 +54,12 @@ def stability_label(score):
 @st.cache_resource
 def load_model():
 
+    # return tf.keras.models.load_model(
+    #     'single_lstm_64.keras',
+    #     custom_objects={'nasa_loss': nasa_loss}
+    # )
     return tf.keras.models.load_model(
-        'single_lstm_64.keras',
+        'best_config_model.keras',
         custom_objects={'nasa_loss': nasa_loss}
     )
 
@@ -212,28 +218,31 @@ st.divider()
 
 st.header('Fleet Maintenance Cost Calculator')
 
-col1, col2, col3, col4 = st.columns(4)
-labor_cost = col1.number_input('Labor Cost ($/hr)')
-fix_time = col2.number_input('Time to Fix (hrs)')
-inv_time = col3.number_input('Time for Causal Investigation (hrs)')
-aircraft_ev = col4.number_input('Aircraft Economic Value ($/hr)')
-engine_cost = st.number_input('Engine Cost ($)')
+col1, col2, col3 = st.columns(3)
+labor_cost = col1.number_input('Labor Cost ($/hr)', value=231)
+fix_time = col2.number_input('Time to Fix (hrs)', value=5.5)
+aircraft_ev = col3.number_input('Aircraft Economic Value ($/hr)', value=4800)
+col1, col2, _ = st.columns(3)
+engine_cost = col1.number_input(
+    'Engine Cost ($)',
+    help='Cost spread over the engine\'s life to price wasted cycles. If engines are '
+         'overhauled rather than scrapped, use the overhaul (shop visit) cost instead.',
 
-
-
-
-
-
-reactive_cost = calculate_reactive_maintenance_cost(
-    labor_cost,
-    fix_time,
-    inv_time,
-    aircraft_ev
-) * len(fleet)
+    value=5700000
+)
+fixed_interval = col2.number_input(
+    'Fixed Interval (cycles)',
+    min_value=1,
+    value=125,
+    step=5,
+    help='Replace every engine after this many cycles, whatever its condition.',
+)
 
 # Each engine's estimated total life, from its current age plus the model's predicted RUL
 engine_life = fleet['Age (cycles)'] + fleet['Predicted RUL']
-missed_cycles = mae  # per engine
+# Engines are replaced `margin` cycles before their predicted failure. Prediction errors
+# aren't added on top: early and late ones roughly cancel in the average life wasted.
+missed_cycles = margin  # per engine
 
 predictive_cost = calculate_predictive_maintenance_cost(
     labor_cost,
@@ -243,6 +252,24 @@ predictive_cost = calculate_predictive_maintenance_cost(
     engine_life,
     missed_cycles,
 )
+
+perfect_cost = calculate_perfect_maintenance_cost(
+    labor_cost,
+    fix_time,
+    aircraft_ev,
+    engine_cost,
+    engine_life,
+)
+
+fixed_interval_cost = calculate_fixed_interval_maintenance_cost(
+    labor_cost,
+    fix_time,
+    aircraft_ev,
+    engine_cost,
+    engine_life,
+    fixed_interval,
+)
+early_failures = int((engine_life <= fixed_interval).sum())
 
 
 def format_dollars(amount):
@@ -257,26 +284,187 @@ def format_dollars(amount):
 
 
 col1, col2, col3 = st.columns(3)
-col1.metric('Reactive Maint. Cost', format_dollars(reactive_cost))
-col2.metric('Predictive Maint. Cost', format_dollars(predictive_cost))
-
-savings = reactive_cost - predictive_cost
-if reactive_cost > 0:
-    # Shown as the change in cost (negative = cheaper), so a saving gets a down arrow;
-    # 'inverse' colors that down arrow green and a cost increase red.
-    cost_change = -100 * savings / reactive_cost
-    delta = f'{cost_change:.2f}%'
-else:
-    delta = None
+col1.metric(
+    'Fixed-Interval Cost',
+    format_dollars(fixed_interval_cost),
+    help='Cost over each engine\'s estimated life of replacing it at the fixed interval.',
+)
+col2.metric(
+    'Predictive Maint. Cost',
+    format_dollars(predictive_cost),
+    help=f'Replaces each engine {margin:.0f} cycles (the safety buffer) before its predicted failure.',
+)
 col3.metric(
-    'Predictive Savings',
+    'Perfect Foresight Cost',
+    format_dollars(perfect_cost),
+    help='Best case: every engine is replaced exactly one cycle before it fails.',
+)
+
+savings = fixed_interval_cost - predictive_cost
+# Shown as the change in cost (negative = cheaper), so a saving gets a down arrow;
+# 'inverse' colors that down arrow green and a cost increase red.
+delta = f'{-100 * savings / fixed_interval_cost:.2f}%' if fixed_interval_cost > 0 else None
+
+possible_savings = fixed_interval_cost - perfect_cost
+if possible_savings > 0:
+    captured = f'{100 * savings / possible_savings:.1f}%'
+else:
+    captured = 'N/A'  # perfect foresight saves nothing over the fixed interval
+
+col1, col2, _ = st.columns(3)
+col1.metric(
+    'Predictive Savings vs. Fixed',
     format_dollars(savings),
     delta=delta,
     delta_color='inverse',
 )
+col2.metric(
+    'Savings Captured vs. Fixed',
+    captured,
+    help='Predictive savings as a share of the savings perfect foresight would give over '
+         'fixed-interval maintenance. 100% matches perfect foresight; negative means '
+         'predictive costs more than fixed-interval.',
+)
+
+if early_failures > 0:
+    st.warning(
+        f'At a {fixed_interval}-cycle interval, {early_failures} of {len(fleet)} engines are estimated '
+        'to fail before their scheduled replacement. Failure costs are not modeled, so the '
+        'fixed-interval cost is understated. Use a shorter interval for a fair comparison.'
+    )
+else:
+    st.caption(
+        f'At a {fixed_interval}-cycle interval, no engines are estimated to fail before their '
+        'scheduled replacement.'
+    )
+
+# ------------------------------------------------------- 3D savings explorer
+st.subheader('Savings Explorer')
+
+# Label -> (current input, value to build the axis around if the input is 0)
+COST_INPUTS = {
+    'Labor Cost ($/hr)': (labor_cost, 231),
+    'Time to Fix (hrs)': (fix_time, 5.5),
+    'Aircraft Economic Value ($/hr)': (aircraft_ev, 4800),
+    'Engine Cost ($)': (engine_cost, 5_700_000),
+    'Fixed Interval (cycles)': (fixed_interval, 125),
+}
+GRID_STEPS = 8  # points per axis
+
+# Single-hue ramp for magnitude; blue/red around a gray zero if any savings are negative
+SEQUENTIAL_SCALE = ['#9dc8f7', '#6aabf1', '#338ced', '#2370cd', '#1757ac', '#0f4a96']
+DIVERGING_SCALE = ['#dc3c3d', '#b0b0b0', '#2370cd']
 
 
+@st.cache_data
+def savings_grid(axis_values, held_values, engine_life, missed_cycles):
+    """
+    Predictive savings and savings captured vs. fixed, at every combination of axis values.
 
+    axis_values: {input label: list of values} for the three axes.
+    held_values: {input label: value} for the inputs that aren't on an axis.
+    """
+    rows = []
+    for combo in itertools.product(*axis_values.values()):
+        point = dict(zip(axis_values, combo))
+        values = {**held_values, **point}
+        labor = values['Labor Cost ($/hr)']
+        fix = values['Time to Fix (hrs)']
+        ev = values['Aircraft Economic Value ($/hr)']
+        engine = values['Engine Cost ($)']
+
+        fixed = calculate_fixed_interval_maintenance_cost(
+            labor, fix, ev, engine, engine_life, values['Fixed Interval (cycles)']
+        )
+        predictive = calculate_predictive_maintenance_cost(labor, fix, ev, engine, engine_life, missed_cycles)
+        perfect = calculate_perfect_maintenance_cost(labor, fix, ev, engine, engine_life)
+
+        point['savings'] = fixed - predictive
+        point['captured'] = 100 * (fixed - predictive) / (fixed - perfect) if fixed > perfect else np.nan
+        rows.append(point)
+    return pd.DataFrame(rows)
+
+
+def axis_range(label):
+    """Values from 50% to 150% of the current input."""
+    current, fallback = COST_INPUTS[label]
+    center = current if current > 0 else fallback
+    low, high = 0.5 * center, 1.5 * center
+    if label == 'Fixed Interval (cycles)':
+        # Stay below the shortest engine life: failures aren't priced, so longer
+        # intervals would look cheaper than they are
+        longest_safe = max(2, int(np.ceil(engine_life.min())) - 1)
+        high = min(high, longest_safe)
+        low = max(1, min(low, 0.5 * longest_safe))
+    return np.linspace(low, high, GRID_STEPS).tolist()
+
+
+labels = list(COST_INPUTS)
+col1, col2, col3, col4 = st.columns(4)
+x_label = col1.selectbox('X axis', labels, index=labels.index('Time to Fix (hrs)'))
+y_options = [l for l in labels if l != x_label]
+y_label = col2.selectbox(
+    'Y axis', y_options,
+    index=y_options.index('Engine Cost ($)') if 'Engine Cost ($)' in y_options else 0,
+)
+z_options = [l for l in y_options if l != y_label]
+z_label = col3.selectbox(
+    'Z axis', z_options,
+    index=z_options.index('Fixed Interval (cycles)') if 'Fixed Interval (cycles)' in z_options else 0,
+)
+color_label = col4.selectbox('Color', ['Predictive Savings vs. Fixed', 'Savings Captured vs. Fixed'])
+
+axes = [x_label, y_label, z_label]
+held = {label: COST_INPUTS[label][0] for label in labels if label not in axes}
+grid = savings_grid({label: axis_range(label) for label in axes}, held, engine_life, missed_cycles)
+
+if color_label == 'Predictive Savings vs. Fixed':
+    color_column, colorbar_title, tick_format = 'savings_m', 'Savings ($M)', '$,.4~r'
+    grid['savings_m'] = grid['savings'] / 1e6
+    grid['color_text'] = grid['savings'].map(format_dollars)
+else:
+    color_column, colorbar_title, tick_format = 'captured', 'Captured (%)', '.1f'
+    grid = grid.dropna(subset=['captured'])
+    grid['color_text'] = grid['captured'].map('{:.1f}%'.format)
+
+if grid.empty:
+    st.info('Perfect foresight saves nothing over the fixed interval here, so there is nothing to plot.')
+else:
+    has_negative = grid[color_column].min() < 0
+    marker = dict(
+        size=6,
+        color=grid[color_column],
+        colorscale=DIVERGING_SCALE if has_negative else SEQUENTIAL_SCALE,
+        colorbar=dict(title=colorbar_title, tickformat=tick_format),
+    )
+    if has_negative:
+        marker['cmid'] = 0
+
+    explorer = go.Figure(go.Scatter3d(
+        x=grid[x_label], y=grid[y_label], z=grid[z_label],
+        mode='markers',
+        marker=marker,
+        customdata=grid[['color_text']],
+        hovertemplate=(
+            f'{x_label}: %{{x:,.5~r}}<br>{y_label}: %{{y:,.5~r}}<br>{z_label}: %{{z:,.5~r}}<br>'
+            f'{color_label}: %{{customdata[0]}}<extra></extra>'
+        ),
+    ))
+    explorer.update_layout(
+        height=600,
+        margin=dict(l=0, r=0, t=0, b=0),
+        scene=dict(
+            xaxis_title=x_label, yaxis_title=y_label, zaxis_title=z_label,
+            # Off-diagonal, so rows of points don't line up behind each other
+            camera=dict(eye=dict(x=2.1, y=1.3, z=0.9)),
+        ),
+    )
+    st.plotly_chart(explorer, use_container_width=True)
+    st.caption(
+        'Each axis runs from 50% to 150% of your input above (fixed interval stops before the first '
+        'estimated engine failure). Held at your inputs: '
+        + ', '.join(f'{label} = {value:,}' for label, value in held.items()).replace('$', '\\$') + '.'
+    )
 
 st.divider()
 
