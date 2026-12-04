@@ -14,7 +14,7 @@ Access the deployed application here: [Jet Engine RUL Predictor](https://engined
 
 ![Replacement Recommendation](media/replacement_recommendation.png)
 
-![Savings Explorer](media/savings_explorer.png)
+![Engine Detail](media/engine_detail.png)
 
 ## Dataset
 
