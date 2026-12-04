@@ -160,17 +160,25 @@ def local_feature_importance(model, data, feature_cols):
 
 AVG_HRS_PER_CYCLE=5
 
-def calculate_predictive_maintenance_cost(labor_cost, fix_time, aircraft_ev, engine_cost, engine_life, missed_cycles):
+def calculate_predictive_maintenance_cost(
+    labor_cost, fix_time, aircraft_ev, engine_cost, engine_life, missed_cycles, failure_premium=0
+):
     """
-    engine_life: per-engine estimated total life in cycles (age + predicted RUL).
-    missed_cycles: cycles of life thrown away per engine by replacing early (scalar or per-engine array).
+    engine_life: per-engine total life in cycles (the app passes actual life: age + true RUL).
+    missed_cycles: per engine, true failure cycle minus replacement cycle (scalar or per-engine
+        array). 0 or less means the engine fails before its replacement: no life is wasted,
+        but it is charged failure_premium on top of the replacement.
+    failure_premium: extra $ per engine that fails in service.
     """
     engine_life = np.asarray(engine_life, dtype=float)
+    missed_cycles = np.broadcast_to(np.asarray(missed_cycles, dtype=float), engine_life.shape)
+    failed = missed_cycles <= 0
     # Early replacement doesn't ground the aircraft; it throws away unused engine life,
     # so missed cycles are priced at each engine's cost per cycle, not the aircraft's earnings.
     engine_cost_per_cycle = engine_cost / engine_life
     downtime = (labor_cost + aircraft_ev) * fix_time * len(engine_life)
-    return downtime + np.sum(engine_cost_per_cycle * missed_cycles)
+    wasted_life = np.sum(engine_cost_per_cycle * np.where(failed, 0, missed_cycles))
+    return float(downtime + wasted_life + failure_premium * failed.sum())
 
 
 def calculate_perfect_maintenance_cost(labor_cost, fix_time, aircraft_ev, engine_cost, engine_life):
@@ -189,13 +197,13 @@ def calculate_fixed_interval_maintenance_cost(
     """
     Fleet cost of replacing every engine each `interval` cycles, whatever its condition.
 
-    Over an engine's estimated total life, engine_life / interval replacements are needed
+    Over an engine's total life, engine_life / interval replacements are needed
     instead of one, so it pays for that many downtime events plus the extra engines.
 
     Failure costs are not modeled: an engine that fails before the interval is charged one
     ordinary replacement, so the cost is understated if the interval exceeds any engine's life.
 
-    engine_life: per-engine estimated total life in cycles (age + predicted RUL).
+    engine_life: per-engine total life in cycles (the app passes actual life: age + true RUL).
     """
     replacements = np.maximum(np.asarray(engine_life, dtype=float) / interval, 1)
     downtime = (labor_cost + aircraft_ev) * fix_time * replacements

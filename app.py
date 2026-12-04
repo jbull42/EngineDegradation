@@ -16,23 +16,27 @@ import plotly.graph_objects as go
 feature_cols = [2, 3, 4, 6, 7, 8, 11, 12, 13, 15, 16, 17, 18, 19, 21, 24, 25]
 feature_cols = [str(index) for index in feature_cols]
 
+MODEL_FILE = 'best_config_model.keras'  # calibration.json must come from this model
 RUL_CAP = 125
-Z_95 = 1.645  # one-sided 95% safety buffer on the prediction
+Z_99 =  2.326  # one-sided 99% safety buffer on the prediction
 
-# (minimum predicted RUL, status, color), checked top to bottom
+# (minimum cycles until replacement, status, color), checked top to bottom.
+# Cycles until replacement = predicted RUL minus the safety buffer ('Replace In').
 STATUS_LEVELS = [
-    (100, 'Healthy', '#2e7d32'),   # green
-    (75, 'Watch', '#7cb342'),      # light green
-    (50, 'Plan', '#f9a825'),       # yellow
+    # Replace In tops out near RUL_CAP minus the ~35-cycle buffer (about 90), so levels fit in 25-90
+    (70, 'Healthy', '#2e7d32'),    # green
+    (55, 'Watch', '#7cb342'),      # light green
+    (40, 'Plan', '#f9a825'),       # yellow
     (25, 'Worn', '#ef6c00'),       # orange
     (0, 'Critical', '#c62828'),    # red
 ]
 STATUS_COLORS = {status: color for _, status, color in STATUS_LEVELS}
+CRITICAL_THRESHOLD = STATUS_LEVELS[-2][0]  # below this many cycles to replacement = Critical
 
 
-def health_status(predicted_rul):
+def health_status(replace_in):
     for threshold, status, _ in STATUS_LEVELS:
-        if predicted_rul >= threshold:
+        if replace_in >= threshold:
             return status
     return 'Critical'
 
@@ -59,7 +63,7 @@ def load_model():
     #     custom_objects={'nasa_loss': nasa_loss}
     # )
     return tf.keras.models.load_model(
-        'best_config_model.keras',
+        MODEL_FILE,
         custom_objects={'nasa_loss': nasa_loss}
     )
 
@@ -102,7 +106,7 @@ def build_fleet_table(_model, test, true_rul, interval_scale):
     rmse = root_mean_squared_error(np.clip(true_rul, 0, RUL_CAP), raw_predictions)
     nasa = nasa_loss(np.clip(true_rul, 0, RUL_CAP), raw_predictions)
     mae = mean_absolute_error(np.clip(true_rul, 0, RUL_CAP), raw_predictions)
-    margin = Z_95 * rmse
+    margin = Z_99 * rmse
 
     age = test.groupby('engine').size()
     predicted_rul = np.maximum(0, np.floor(raw_predictions)).astype(int)
@@ -119,7 +123,7 @@ def build_fleet_table(_model, test, true_rul, interval_scale):
         'RUL Low (90%)': np.maximum(0, np.floor(uncertainty['mc_lower'])).astype(int),
         'RUL High (90%)': np.maximum(0, np.floor(uncertainty['mc_upper'])).astype(int),
         'Wear (%)': 100 * age.to_numpy() / (age.to_numpy() + predicted_rul),
-        'Status': [health_status(r) for r in predicted_rul],
+        'Status': [health_status(r) for r in replace_in],
         'Replace In (cycles)': replace_in,
         'Replace By Cycle': age.to_numpy() + replace_in,
         # 'Actual RUL': true_rul,
@@ -166,9 +170,14 @@ col4.metric('Safety Buffer', f'{margin:.0f} cycles')
 
 st.caption(
     f'Replacement dates subtract a {margin:.0f}-cycle safety buffer '
-    f'(1.645 × model RMSE of {rmse:.1f}) from the predicted RUL. '
+    f'(2.326 × model RMSE of {rmse:.1f}) from the predicted RUL. '
     'Actual RUL is shown for hindsight comparison only.'
 )
+if calibration and calibration.get('model') != MODEL_FILE:
+    st.warning(
+        f'calibration.json was not made from {MODEL_FILE}, so the uncertainty bands may be wrong. '
+        'Run the calibration cell in preprocess.ipynb.'
+    )
 
 status_filter = st.multiselect(
     'Show statuses:',
@@ -222,7 +231,7 @@ col1, col2, col3 = st.columns(3)
 labor_cost = col1.number_input('Labor Cost ($/hr)', value=231)
 fix_time = col2.number_input('Time to Fix (hrs)', value=5.5)
 aircraft_ev = col3.number_input('Aircraft Economic Value ($/hr)', value=4800)
-col1, col2, _ = st.columns(3)
+col1, col2, col3 = st.columns(3)
 engine_cost = col1.number_input(
     'Engine Cost ($)',
     help='Cost spread over the engine\'s life to price wasted cycles. If engines are '
@@ -237,12 +246,22 @@ fixed_interval = col2.number_input(
     step=5,
     help='Replace every engine after this many cycles, whatever its condition.',
 )
+failure_premium = col3.number_input(
+    'Failure Premium ($/failure)',
+    value=20_000_000,
+    help='Extra cost when an engine fails before its predictive replacement: secondary damage, '
+         'unplanned downtime, cancellations, etc.',
+)
 
-# Each engine's estimated total life, from its current age plus the model's predicted RUL
-engine_life = fleet['Age (cycles)'] + fleet['Predicted RUL']
-# Engines are replaced `margin` cycles before their predicted failure. Prediction errors
-# aren't added on top: early and late ones roughly cancel in the average life wasted.
-missed_cycles = margin  # per engine
+# Each engine's actual total life (current age + true RUL), used to price costs in hindsight
+true_rul_by_engine = pd.Series(true_rul, index=np.arange(1, len(true_rul) + 1))
+fleet_true_rul = true_rul_by_engine.loc[fleet['Engine']].to_numpy()
+engine_life = fleet['Age (cycles)'].to_numpy() + fleet_true_rul
+# Life wasted per engine: true failure cycle minus recommended replacement cycle.
+# Both are measured from the same age, so this is true RUL minus 'Replace In'.
+# 0 or less means the engine fails before its recommended replacement.
+missed_cycles = fleet_true_rul - fleet['Replace In (cycles)'].to_numpy()
+predictive_failures = int((missed_cycles <= 0).sum())
 
 predictive_cost = calculate_predictive_maintenance_cost(
     labor_cost,
@@ -251,6 +270,7 @@ predictive_cost = calculate_predictive_maintenance_cost(
     engine_cost,
     engine_life,
     missed_cycles,
+    failure_premium,
 )
 
 perfect_cost = calculate_perfect_maintenance_cost(
@@ -287,12 +307,14 @@ col1, col2, col3 = st.columns(3)
 col1.metric(
     'Fixed-Interval Cost',
     format_dollars(fixed_interval_cost),
-    help='Cost over each engine\'s estimated life of replacing it at the fixed interval.',
+    help='Cost over each engine\'s actual life of replacing it at the fixed interval.',
 )
 col2.metric(
     'Predictive Maint. Cost',
     format_dollars(predictive_cost),
-    help=f'Replaces each engine {margin:.0f} cycles (the safety buffer) before its predicted failure.',
+    help=f'Replaces each engine {margin:.0f} cycles (the safety buffer) before its predicted failure. '
+         'Wasted life uses each engine\'s true failure cycle; engines that fail first are '
+         'charged the failure premium.',
 )
 col3.metric(
     'Perfect Foresight Cost',
@@ -326,15 +348,21 @@ col2.metric(
          'predictive costs more than fixed-interval.',
 )
 
+st.caption(
+    f'Predictive maintenance wastes {missed_cycles[missed_cycles > 0].sum():,} cycles of engine life in total '
+    f'(average {missed_cycles[missed_cycles > 0].mean():.1f} per engine replaced in time), and '
+    f'{predictive_failures} of {len(fleet)} engines fail before their recommended replacement.'
+)
+
 if early_failures > 0:
     st.warning(
-        f'At a {fixed_interval}-cycle interval, {early_failures} of {len(fleet)} engines are estimated '
-        'to fail before their scheduled replacement. Failure costs are not modeled, so the '
+        f'At a {fixed_interval}-cycle interval, {early_failures} of {len(fleet)} engines '
+        'to fail before their scheduled replacement. Fixed-interval failure costs are not modeled, so the '
         'fixed-interval cost is understated. Use a shorter interval for a fair comparison.'
     )
 else:
     st.caption(
-        f'At a {fixed_interval}-cycle interval, no engines are estimated to fail before their '
+        f'At a {fixed_interval}-cycle interval, no engines fail before their '
         'scheduled replacement.'
     )
 
@@ -348,6 +376,7 @@ COST_INPUTS = {
     'Aircraft Economic Value ($/hr)': (aircraft_ev, 4800),
     'Engine Cost ($)': (engine_cost, 5_700_000),
     'Fixed Interval (cycles)': (fixed_interval, 125),
+    'Failure Premium ($/failure)': (failure_premium, 20_000_000),
 }
 GRID_STEPS = 8  # points per axis
 
@@ -376,7 +405,9 @@ def savings_grid(axis_values, held_values, engine_life, missed_cycles):
         fixed = calculate_fixed_interval_maintenance_cost(
             labor, fix, ev, engine, engine_life, values['Fixed Interval (cycles)']
         )
-        predictive = calculate_predictive_maintenance_cost(labor, fix, ev, engine, engine_life, missed_cycles)
+        predictive = calculate_predictive_maintenance_cost(
+            labor, fix, ev, engine, engine_life, missed_cycles, values['Failure Premium ($/failure)']
+        )
         perfect = calculate_perfect_maintenance_cost(labor, fix, ev, engine, engine_life)
 
         point['savings'] = fixed - predictive
@@ -391,7 +422,7 @@ def axis_range(label):
     center = current if current > 0 else fallback
     low, high = 0.5 * center, 1.5 * center
     if label == 'Fixed Interval (cycles)':
-        # Stay below the shortest engine life: failures aren't priced, so longer
+        # Stay below the shortest engine life: fixed-interval failures aren't priced, so longer
         # intervals would look cheaper than they are
         longest_safe = max(2, int(np.ceil(engine_life.min())) - 1)
         high = min(high, longest_safe)
@@ -462,7 +493,7 @@ else:
     st.plotly_chart(explorer, use_container_width=True)
     st.caption(
         'Each axis runs from 50% to 150% of your input above (fixed interval stops before the first '
-        'estimated engine failure). Held at your inputs: '
+        'engine failure). Held at your inputs: '
         + ', '.join(f'{label} = {value:,}' for label, value in held.items()).replace('$', '\\$') + '.'
     )
 
@@ -513,8 +544,8 @@ for col, (_, eng), rec in zip(st.columns(len(aircraft_engines)), aircraft_engine
         else:
             st.success(f"Keep flying. {rec['reason']}")
 
-min_rul = min([eng['Predicted RUL'] for _, eng in aircraft_engines.iterrows()])
-check_back = min_rul - 25
+# Cycles until the sooner of the two engines turns Critical
+check_back = aircraft_engines['Replace In (cycles)'].min() - CRITICAL_THRESHOLD
 
 
 if True in [engine['replace'] for engine in advice['engines']]:
@@ -582,7 +613,7 @@ st.divider()
 predictions = index[index['engine'] == engine_input].reset_index(drop=True)
 band = engine_uncertainty(model, test, engine_input, interval_scale)
 
-st.subheader('Predicted RUL Over Time')
+st.subheader('Cycles Until Replacement Over Time')
 
 stability = trajectory_stability(predictions['cycle'], predictions['predicted_rul'])
 if stability is None:
@@ -595,29 +626,40 @@ else:
         unsafe_allow_html=True,
     )
 
+# Plot cycles until replacement (predicted RUL minus the safety buffer, floored at 0),
+# the same quantity the status levels use, so the Critical line sits at CRITICAL_THRESHOLD
+def to_replace_in(rul):
+    return np.maximum(0, rul - margin)
+
+
+replace_in_upper = to_replace_in(band['mc_upper'])
+replace_in_line = to_replace_in(predictions['predicted_rul'])
+
 fig = go.Figure([
     go.Scatter(
-        x=band['cycle'], y=band['mc_upper'],
+        x=band['cycle'], y=replace_in_upper,
         mode='lines', line=dict(width=0), hoverinfo='skip', showlegend=False,
     ),
     go.Scatter(
-        x=band['cycle'], y=band['mc_lower'],
+        x=band['cycle'], y=to_replace_in(band['mc_lower']),
         mode='lines', line=dict(width=0), fill='tonexty',
         fillcolor='rgba(31, 119, 180, 0.2)', name='90% range (MC dropout)',
     ),
     go.Scatter(
-        x=predictions['cycle'], y=predictions['predicted_rul'],
-        mode='lines', line=dict(color='#1f77b4'), name='Predicted RUL',
+        x=predictions['cycle'], y=replace_in_line,
+        mode='lines', line=dict(color='#1f77b4'), name='Cycles until replacement',
     ),
 ])
 
-fig.update_layout(xaxis_title='Cycle', yaxis_title='Predicted RUL', hovermode='x unified')
-fig.update_yaxes(range=[0, max(band['mc_upper'].max(), predictions['predicted_rul'].max()) + 5])
+fig.update_layout(
+    xaxis_title='Cycle', yaxis_title='Cycles Until Replacement', hovermode='x unified'
+)
+fig.update_yaxes(range=[0, max(replace_in_upper.max(), replace_in_line.max()) + 5])
 
 fig.add_hline(
-    y=25,
+    y=CRITICAL_THRESHOLD,
     line_color='red',
-    annotation_text="Critical Point (25 cycles left)",
+    annotation_text=f'Critical Point ({CRITICAL_THRESHOLD} cycles to replacement)',
     annotation_position='top left'
 )
 
@@ -625,6 +667,7 @@ st.plotly_chart(fig, use_container_width=True)
 
 if calibration:
     st.caption(
+        f'Line and band are predicted RUL minus the {margin:.0f}-cycle safety buffer. '
         f'Shaded band: MC dropout range widened {interval_scale:.2f}× so that '
         f'{calibration["interval"]:.0%} of validation engines\' true RUL falls inside it '
         f'(uncalibrated, only {calibration["raw_coverage"]:.0%} did).'
@@ -636,14 +679,3 @@ else:
     )
 
 # st.subheader(f'Actual Remaining Useful Life: {engine["Actual RUL"]} cycles')
-
-feature_importance = local_feature_importance(model, data, feature_cols)
-
-# st.subheader('Most Important Sensors')
-# for row in range(len(feature_importance.head(10))):
-#     feature = f'Sensor {feature_importance.iloc[row]["feature"]}'
-#     importance = feature_importance.iloc[row]['prediction_change']
-#     sign = '+' if importance > 0 else ''
-#     color = 'red' if importance < 0 else 'green'
-#     importance = f'{sign}{importance:.2f}'
-#     st.write(f'{feature}: :{color}[{importance}] cycles')

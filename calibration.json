@@ -1,7 +1,8 @@
 {
   "interval": 0.9,
   "n_samples": 50,
-  "interval_scale": 2.317101676314794,
-  "raw_coverage": 0.501432664756447,
-  "n_windows": 3490
+  "interval_scale": 2.9162807934223784,
+  "raw_coverage": 0.4710601719197708,
+  "n_windows": 3490,
+  "model": "best_config_model.keras"
 }
